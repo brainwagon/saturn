@@ -13,7 +13,13 @@ uniform float u_time;
 uniform int u_samples;
 uniform vec2 u_jitter;
 uniform int u_equirect;
+uniform int u_near_boulders;
 uniform vec2 u_res;
+uniform vec2 u_wake_phase;
+uniform vec3 u_e_rad;
+uniform vec3 u_e_pro;
+uniform float u_r_cam_km;
+uniform float u_omega0;
 
 uniform float u_r_min;
 uniform float u_r_max;
@@ -73,6 +79,29 @@ float fbm3(vec3 p, int octaves) {
         freq *= 2.1;
     }
     return tot / norm;
+}
+
+float hash2_p(vec2 p) {
+    uvec2 ip = uvec2(ivec2(floor(p)));
+    uint n = ip.x * 374761393u + ip.y * 668265263u + 1442695041u;
+    n = (n ^ (n >> 13u)) * 1274126177u;
+    n = n ^ (n >> 16u);
+    return float(n & 0x00FFFFFFu) / 16777216.0;
+}
+
+float vnoise2_p(vec2 p, vec2 per) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float c00 = hash2_p(mod(i, per));
+    float c10 = hash2_p(mod(i + vec2(1.0, 0.0), per));
+    float c01 = hash2_p(mod(i + vec2(0.0, 1.0), per));
+    float c11 = hash2_p(mod(i + vec2(1.0, 1.0), per));
+    return 2.0 * mix(mix(c00, c10, u.x), mix(c01, c11, u.x), u.y) - 1.0;
+}
+
+float phi_slab(float z) {
+    return 0.5 * (1.0 + tanh(clamp(z / 0.0075, -12.0, 12.0)));
 }
 
 // ------------------------------------------------------------------ Geometry
@@ -338,7 +367,8 @@ vec4 march_limb_atmosphere(vec3 cam_pos, vec3 d, float t_enter, float t_exit, ve
 }
 
 // ------------------------------------------------------------------ Rings
-vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, float in_sun_soft) {
+vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, float in_sun_soft,
+                 float tau_los_override, float lit_blend_override) {
     float r_rp = length(p_r.xy);
     float d_ang = (2.0 * u_half_tan.y) / max(u_res.y, 1.0);
     float w_px = t_rp * d_ang;
@@ -356,6 +386,22 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
     float dust_r = rp.z;
     float wake_amp = rp.w;
 
+    // Band-limited meso-scale self-gravity wakes & icy clump grain (< 250 m/px)
+    if (w_px < 0.25) {
+        vec2 dp_km = p_r.xy - u_cam_pos.xy;
+        float dr_cam = dot(dp_km, u_e_rad.xy) + 0.5 * dot(dp_km, dp_km) / max(u_r_cam_km, 60268.0);
+        float darc_cam = dot(dp_km, u_e_pro.xy);
+        float wx = mod(u_wake_phase.x + dr_cam, 32.0);
+        float wy = mod(u_wake_phase.y + darc_cam - 1.5 * u_omega0 * dr_cam * u_time, 32.0);
+        float fade1 = 1.0 - smoothstep(0.03, 0.25, w_px);
+        float fade2 = 1.0 - smoothstep(0.004, 0.045, w_px);
+        vec2 q1 = vec2(wx * 16.0 + wy * 6.0, -wx * 2.0 + wy * 3.0);
+        float w_n = vnoise2_p(q1, vec2(32.0));
+        float g_n = (fade2 > 0.001) ? vnoise2_p(vec2(wx * 64.0, wy * 64.0), vec2(64.0)) : 0.0;
+        tau_r = max(tau_r * (1.0 + 0.26 * w_n * (0.35 + 0.65 * wake_amp) * fade1), 0.0);
+        alb_r = clamp(alb_r * (1.0 + 0.10 * w_n * fade1 + 0.16 * g_n * fade2), 0.0, 1.0);
+    }
+
     // Differential Keplerian shear for animation (accelerated visually when u_time > 0)
     float omega_k = sqrt(GM_SAT / (r_rp * r_rp * r_rp));
     float az_rp = atan(p_r.y, p_r.x) - omega_k * u_time;
@@ -370,21 +416,20 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
     }
 
     float mu0 = abs(sun_dir.z);
-    float mu = clamp(abs(d_r.z), 1e-3, 1.0);
-    bool same_side = (cam_z * sun_dir.z) > 0.0;
+    float mu = (u_near_boulders == 1) ? max(abs(d_r.z), 0.03) : clamp(abs(d_r.z), 1e-3, 1.0);
 
-    float scat = 0.0;
-    if (same_side) {
-        float scat_1 = alb_r * (mu0 / (mu + mu0)) * (1.0 - exp(-tau_r * (1.0 / mu + 1.0 / mu0)));
-        float scat_m = 0.22 * (alb_r * alb_r) * (mu0 / (mu + mu0)) * (1.0 - exp(-1.5 * tau_r));
-        scat = scat_1 + scat_m;
-    } else {
-        float diff = mu - mu0;
-        float tr_term = (abs(diff) > 1e-4)
-            ? (mu0 / diff) * (exp(-tau_r / mu) - exp(-tau_r / mu0))
-            : (tau_r / mu) * exp(-tau_r / mu);
-        scat = alb_r * max(tr_term, 0.0) * (1.0 + 0.15 * alb_r);
-    }
+    float scat_1 = alb_r * (mu0 / (mu + mu0)) * (1.0 - exp(-tau_r * (1.0 / mu + 1.0 / mu0)));
+    float scat_m = 0.22 * (alb_r * alb_r) * (mu0 / (mu + mu0)) * (1.0 - exp(-1.5 * tau_r));
+    float scat_refl = scat_1 + scat_m;
+
+    float diff = mu - mu0;
+    float tr_term = (abs(diff) > 1e-4)
+        ? (mu0 / diff) * (exp(-tau_r / mu) - exp(-tau_r / mu0))
+        : (tau_r / mu) * exp(-tau_r / mu);
+    float scat_ms_tr = 0.085 * (alb_r * alb_r) * (mu0 / (mu + mu0)) * (1.0 - exp(-1.5 * tau_r)) / (1.0 + 0.42 * tau_r);
+    float scat_trans = alb_r * max(tr_term, 0.0) * (1.0 + 0.15 * alb_r) + scat_ms_tr;
+
+    float scat = mix(scat_trans, scat_refl, lit_blend_override);
 
     float cos_sc = clamp(dot(d_r, sun_dir), -1.0, 1.0);
     float opp_surge = 0.28 * exp(-max(1.0 + cos_sc, 0.0) / 0.03);
@@ -423,8 +468,14 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
 
     vec3 rad = rgb_r * (1.55 * scat * phase_factor * in_sun_soft)
              + (rgb_r * pl_shine_rgb) * planetshine;
-    float alpha = 1.0 - exp(-tau_r / mu);
-    return vec4(rad, alpha);
+    float alpha_full = 1.0 - exp(-tau_r / mu);
+    if (tau_los_override >= 0.0) {
+        float alpha = 1.0 - exp(-tau_r * tau_los_override);
+        float alpha_frac = clamp(alpha / max(alpha_full, 1e-4), 0.0, 1.0);
+        rad *= alpha_frac;
+        return vec4(rad, alpha);
+    }
+    return vec4(rad, alpha_full);
 }
 
 // ------------------------------------------------------------------ Ray trace
@@ -456,10 +507,19 @@ vec3 trace_ray(vec3 d) {
 
     bool has_rp = (t_rp < INF * 0.5);
     bool rp_bg = has_rp && hit_halo && (t_rp >= t_closest);
+    float sun_sign = (u_sun_dir.z > 0.0) ? 1.0 : -1.0;
+    float lit_blend = (u_near_boulders == 1)
+        ? smoothstep(-0.014, 0.014, u_cam_pos.z * sun_sign)
+        : ((u_cam_pos.z * u_sun_dir.z > 0.0) ? 1.0 : 0.0);
+
     if (rp_bg) {
         vec3 p_rp = u_cam_pos + t_rp * d;
         float in_sun = shadow_penumbra(p_rp, u_sun_dir);
-        vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, in_sun);
+        vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, in_sun, -1.0, lit_blend);
+        if (u_near_boulders == 1) {
+            float handoff = mix(0.20, 1.0, smoothstep(0.24, 1.05, t_rp));
+            rg *= handoff;
+        }
         col = rg.rgb + (1.0 - rg.a) * col;
     }
 
@@ -472,12 +532,48 @@ vec3 trace_ray(vec3 d) {
         col = halo.rgb + (1.0 - halo.a) * col;
     }
 
-    bool rp_fg = has_rp && (t_rp < t_pl) && (!rp_bg);
-    if (rp_fg) {
-        vec3 p_rp = u_cam_pos + t_rp * d;
-        float in_sun = shadow_penumbra(p_rp, u_sun_dir);
-        vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, in_sun);
-        col = rg.rgb + (1.0 - rg.a) * col;
+    if (u_near_boulders == 1) {
+        const float S_RING = 0.0075;
+        float t_max_fg = hit_pl ? t_pl : (hit_halo ? t_closest : 300000.0);
+        float p0 = phi_slab(u_cam_pos.z);
+        float p1 = phi_slab(u_cam_pos.z + t_max_fg * d.z);
+        float z_norm = abs(u_cam_pos.z / S_RING);
+        float rho0 = 0.0;
+        if (z_norm <= 10.0) {
+            float ch = cosh(z_norm);
+            rho0 = 0.5 / (S_RING * ch * ch);
+        }
+        float path_over_mu = (abs(t_max_fg * d.z) < 1e-3) ? (rho0 * t_max_fg) : (abs(p1 - p0) / abs(d.z));
+        if (path_over_mu > 1e-5) {
+            float t_med = 0.0;
+            if (abs(d.z) > 1e-4) {
+                float p_med = 0.5 * (p0 + p1);
+                float u_med = clamp(2.0 * p_med - 1.0, -0.99999, 0.99999);
+                float z_med = S_RING * 0.5 * log((1.0 + u_med) / (1.0 - u_med));
+                t_med = clamp((z_med - u_cam_pos.z) / d.z, 0.0, t_max_fg);
+            } else {
+                t_med = min(1.5 / max(rho0, 0.05), t_max_fg);
+            }
+            float t_exit_slab = 50.0;
+            if (abs(d.z) > 1e-4) {
+                float z_target = (d.z > 0.0) ? 0.025 : -0.025;
+                t_exit_slab = max((z_target - u_cam_pos.z) / d.z, 0.0);
+            }
+            vec3 p_rp = u_cam_pos + t_med * d;
+            float in_sun = shadow_penumbra(p_rp, u_sun_dir);
+            vec4 rg = shade_rings(p_rp, d, t_med, u_sun_dir, u_cam_pos.z, in_sun, path_over_mu, lit_blend);
+            float handoff = mix(0.20, 1.0, smoothstep(0.24, 1.05, t_exit_slab));
+            rg *= handoff;
+            col = rg.rgb + (1.0 - rg.a) * col;
+        }
+    } else {
+        bool rp_fg = has_rp && (t_rp < t_pl) && (!rp_bg);
+        if (rp_fg) {
+            vec3 p_rp = u_cam_pos + t_rp * d;
+            float in_sun = shadow_penumbra(p_rp, u_sun_dir);
+            vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, in_sun, -1.0, lit_blend);
+            col = rg.rgb + (1.0 - rg.a) * col;
+        }
     }
 
     return col;

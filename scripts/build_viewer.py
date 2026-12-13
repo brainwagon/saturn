@@ -137,18 +137,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
 <div class="panel">
   <div class="row">
-    <button class="primary" onclick="applyPreset('hero')">Hero (50 mm)</button>
-    <button onclick="applyPreset('overview')">Overview (Cassini)</button>
-    <button onclick="applyPreset('night')">Night / Stars</button>
-    <button onclick="applyPreset('unlit')">Unlit North Face</button>
-    <button onclick="applyPreset('close')">Close B-Ring (1,000 km)</button>
+    <button class="primary" data-preset="hero" onclick="applyPreset('hero')">Hero (50 mm)</button>
+    <button data-preset="overview" onclick="applyPreset('overview')">Overview (Cassini)</button>
+    <button data-preset="night" onclick="applyPreset('night')">Night / Stars</button>
+    <button data-preset="unlit" onclick="applyPreset('unlit')">Unlit North Face</button>
+    <button data-preset="close" onclick="applyPreset('close')">Close B-Ring (1 km)</button>
+    <button data-preset="inside" onclick="applyPreset('inside')">Inside B-Ring (−35 m)</button>
+    <button data-preset="above" onclick="applyPreset('above')">Above B-Ring (+35 m)</button>
     <button onclick="crossPlane()">Cross Plane (N ↔ S)</button>
-    <button onclick="setHeight(50000)">+50k</button>
     <button onclick="setHeight(10000)">+10k</button>
     <button onclick="setHeight(1000)">+1k</button>
+    <button onclick="setHeight(0.1)">+100m</button>
+    <button onclick="setHeight(0)">0m</button>
+    <button onclick="setHeight(-0.1)">−100m</button>
     <button onclick="setHeight(-1000)">−1k</button>
     <button onclick="setHeight(-10000)">−10k</button>
-    <button onclick="setHeight(-50000)">−50k</button>
     <button onclick="setVal('roll', wrap180(S.roll + 180))">Flip 180°</button>
     <button id="playBtn" onclick="togglePlay()">Play Orbit/Shear</button>
     <select id="speedSel" onchange="S.speed = parseFloat(this.value)">
@@ -328,9 +331,15 @@ uniform vec3 u_sun_dir;
 uniform float u_time;
 uniform int u_samples;
 uniform vec2 u_jitter;
+uniform int u_near_boulders;
 uniform vec2 u_res;
 uniform float u_r_min;
 uniform float u_r_max;
+uniform vec2 u_wake_phase;
+uniform vec3 u_e_rad;
+uniform vec3 u_e_pro;
+uniform float u_r_cam_km;
+uniform float u_omega0;
 
 uniform sampler2D u_ring_props;
 uniform sampler2D u_ring_color;
@@ -380,6 +389,28 @@ float fbm3(vec3 p, int octaves) {
     norm += amp; amp *= 0.5; freq *= 2.1;
   }
   return tot / norm;
+}
+
+float hash2_p(vec2 p) {
+  uvec2 ip = uvec2(ivec2(floor(p)));
+  uint n = ip.x * 374761393u + ip.y * 668265263u + 1442695041u;
+  n = (n ^ (n >> 13u)) * 1274126177u;
+  n = n ^ (n >> 16u);
+  return float(n & 0x00FFFFFFu) / 16777216.0;
+}
+
+float vnoise2_p(vec2 p, vec2 per) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float c00 = hash2_p(mod(i, per));
+  float c10 = hash2_p(mod(i + vec2(1.0, 0.0), per));
+  float c01 = hash2_p(mod(i + vec2(0.0, 1.0), per));
+  float c11 = hash2_p(mod(i + vec2(1.0, 1.0), per));
+  return 2.0 * mix(mix(c00, c10, u.x), mix(c01, c11, u.x), u.y) - 1.0;
+}
+
+float phi_slab(float z) {
+  return 0.5 * (1.0 + tanh(clamp(z / 0.0075, -12.0, 12.0)));
 }
 
 float intersect_ellipsoid(vec3 orig, vec3 d) {
@@ -610,7 +641,8 @@ vec4 march_limb_atmosphere(vec3 cam_pos, vec3 d, float t_enter, float t_exit, ve
   return vec4(rad_acc, 1.0 - trans);
 }
 
-vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, float in_sun_soft) {
+vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, float in_sun_soft,
+                 float tau_los_override, float lit_blend_override) {
   float r_rp = length(p_r.xy);
   float d_ang = (2.0 * u_half_tan.y) / max(u_res.y, 1.0);
   float w_px = t_rp * d_ang;
@@ -626,6 +658,21 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
   float dust_r = rp.z;
   float wake_amp = rp.w;
 
+  if (w_px < 0.25) {
+    vec2 dp_km = p_r.xy - u_cam_pos.xy;
+    float dr_cam = dot(dp_km, u_e_rad.xy) + 0.5 * dot(dp_km, dp_km) / max(u_r_cam_km, 60268.0);
+    float darc_cam = dot(dp_km, u_e_pro.xy);
+    float wx = mod(u_wake_phase.x + dr_cam, 32.0);
+    float wy = mod(u_wake_phase.y + darc_cam - 1.5 * u_omega0 * dr_cam * u_time, 32.0);
+    float fade1 = 1.0 - smoothstep(0.03, 0.25, w_px);
+    float fade2 = 1.0 - smoothstep(0.004, 0.045, w_px);
+    vec2 q1 = vec2(wx * 16.0 + wy * 6.0, -wx * 2.0 + wy * 3.0);
+    float w_n = vnoise2_p(q1, vec2(32.0));
+    float g_n = (fade2 > 0.001) ? vnoise2_p(vec2(wx * 64.0, wy * 64.0), vec2(64.0)) : 0.0;
+    tau_r = max(tau_r * (1.0 + 0.26 * w_n * (0.35 + 0.65 * wake_amp) * fade1), 0.0);
+    alb_r = clamp(alb_r * (1.0 + 0.10 * w_n * fade1 + 0.16 * g_n * fade2), 0.0, 1.0);
+  }
+
   float omega_k = sqrt(GM_SAT / (r_rp * r_rp * r_rp));
   float az_rp = atan(p_r.y, p_r.x) - omega_k * u_time;
 
@@ -638,21 +685,19 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
   }
 
   float mu0 = abs(sun_dir.z);
-  float mu = clamp(abs(d_r.z), 1e-3, 1.0);
-  bool same_side = (cam_z * sun_dir.z) > 0.0;
+  float mu = (u_near_boulders == 1) ? max(abs(d_r.z), 0.03) : clamp(abs(d_r.z), 1e-3, 1.0);
 
-  float scat = 0.0;
-  if (same_side) {
-    float scat_1 = alb_r * (mu0 / (mu + mu0)) * (1.0 - exp(-tau_r * (1.0 / mu + 1.0 / mu0)));
-    float scat_m = 0.22 * (alb_r * alb_r) * (mu0 / (mu + mu0)) * (1.0 - exp(-1.5 * tau_r));
-    scat = scat_1 + scat_m;
-  } else {
-    float diff = mu - mu0;
-    float tr_term = (abs(diff) > 1e-4)
-      ? (mu0 / diff) * (exp(-tau_r / mu) - exp(-tau_r / mu0))
-      : (tau_r / mu) * exp(-tau_r / mu);
-    scat = alb_r * max(tr_term, 0.0) * (1.0 + 0.15 * alb_r);
-  }
+  float scat_1 = alb_r * (mu0 / (mu + mu0)) * (1.0 - exp(-tau_r * (1.0 / mu + 1.0 / mu0)));
+  float scat_m = 0.22 * (alb_r * alb_r) * (mu0 / (mu + mu0)) * (1.0 - exp(-1.5 * tau_r));
+  float scat_refl = scat_1 + scat_m;
+
+  float diff = mu - mu0;
+  float tr_term = (abs(diff) > 1e-4)
+    ? (mu0 / diff) * (exp(-tau_r / mu) - exp(-tau_r / mu0))
+    : (tau_r / mu) * exp(-tau_r / mu);
+  float scat_ms_tr = 0.085 * (alb_r * alb_r) * (mu0 / (mu + mu0)) * (1.0 - exp(-1.5 * tau_r)) / (1.0 + 0.42 * tau_r);
+  float scat_trans = alb_r * max(tr_term, 0.0) * (1.0 + 0.15 * alb_r) + scat_ms_tr;
+  float scat = mix(scat_trans, scat_refl, lit_blend_override);
 
   float cos_sc = clamp(dot(d_r, sun_dir), -1.0, 1.0);
   float opp_surge = 0.28 * exp(-max(1.0 + cos_sc, 0.0) / 0.03);
@@ -685,7 +730,14 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
   vec3 pl_shine_rgb = vec3(1.0, 0.84, 0.58);
 
   vec3 rad = rgb_r * (1.55 * scat * phase_factor * in_sun_soft) + (rgb_r * pl_shine_rgb) * planetshine;
-  return vec4(rad, 1.0 - exp(-tau_r / mu));
+  float alpha_full = 1.0 - exp(-tau_r / mu);
+  if (tau_los_override >= 0.0) {
+    float alpha = 1.0 - exp(-tau_r * tau_los_override);
+    float alpha_frac = clamp(alpha / max(alpha_full, 1e-4), 0.0, 1.0);
+    rad *= alpha_frac;
+    return vec4(rad, alpha);
+  }
+  return vec4(rad, alpha_full);
 }
 
 vec3 trace_ray(vec3 d) {
@@ -714,9 +766,15 @@ vec3 trace_ray(vec3 d) {
 
   bool has_rp = (t_rp < INF * 0.5);
   bool rp_bg = has_rp && hit_halo && (t_rp >= t_closest);
+  float sun_sign = (u_sun_dir.z > 0.0) ? 1.0 : -1.0;
+  float lit_blend = (u_near_boulders == 1)
+    ? smoothstep(-0.014, 0.014, u_cam_pos.z * sun_sign)
+    : ((u_cam_pos.z * u_sun_dir.z > 0.0) ? 1.0 : 0.0);
+
   if (rp_bg) {
     vec3 p_rp = u_cam_pos + t_rp * d;
-    vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, shadow_penumbra(p_rp, u_sun_dir));
+    vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, shadow_penumbra(p_rp, u_sun_dir), -1.0, lit_blend);
+    if (u_near_boulders == 1) rg *= mix(0.20, 1.0, smoothstep(0.20, 0.90, t_rp));
     col = rg.rgb + (1.0 - rg.a) * col;
   }
 
@@ -727,11 +785,45 @@ vec3 trace_ray(vec3 d) {
     col = halo.rgb + (1.0 - halo.a) * col;
   }
 
-  bool rp_fg = has_rp && (t_rp < t_pl) && (!rp_bg);
-  if (rp_fg) {
-    vec3 p_rp = u_cam_pos + t_rp * d;
-    vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, shadow_penumbra(p_rp, u_sun_dir));
-    col = rg.rgb + (1.0 - rg.a) * col;
+  if (u_near_boulders == 1) {
+    const float S_RING = 0.0075;
+    float t_max_fg = hit_pl ? t_pl : (hit_halo ? t_closest : 300000.0);
+    float p0 = phi_slab(u_cam_pos.z);
+    float p1 = phi_slab(u_cam_pos.z + t_max_fg * d.z);
+    float z_norm = abs(u_cam_pos.z / S_RING);
+    float rho0 = 0.0;
+    if (z_norm <= 10.0) {
+      float ch = cosh(z_norm);
+      rho0 = 0.5 / (S_RING * ch * ch);
+    }
+    float path_over_mu = (abs(t_max_fg * d.z) < 1e-3) ? (rho0 * t_max_fg) : (abs(p1 - p0) / abs(d.z));
+    if (path_over_mu > 1e-5) {
+      float t_med = 0.0;
+      if (abs(d.z) > 1e-4) {
+        float p_med = 0.5 * (p0 + p1);
+        float u_med = clamp(2.0 * p_med - 1.0, -0.99999, 0.99999);
+        float z_med = S_RING * 0.5 * log((1.0 + u_med) / (1.0 - u_med));
+        t_med = clamp((z_med - u_cam_pos.z) / d.z, 0.0, t_max_fg);
+      } else {
+        t_med = min(1.5 / max(rho0, 0.05), t_max_fg);
+      }
+      float t_exit_slab = 50.0;
+      if (abs(d.z) > 1e-4) {
+        float z_target = (d.z > 0.0) ? 0.025 : -0.025;
+        t_exit_slab = max((z_target - u_cam_pos.z) / d.z, 0.0);
+      }
+      vec3 p_rp = u_cam_pos + t_med * d;
+      vec4 rg = shade_rings(p_rp, d, t_med, u_sun_dir, u_cam_pos.z, shadow_penumbra(p_rp, u_sun_dir), path_over_mu, lit_blend);
+      rg *= mix(0.20, 1.0, smoothstep(0.20, 0.90, t_exit_slab));
+      col = rg.rgb + (1.0 - rg.a) * col;
+    }
+  } else {
+    bool rp_fg = has_rp && (t_rp < t_pl) && (!rp_bg);
+    if (rp_fg) {
+      vec3 p_rp = u_cam_pos + t_rp * d;
+      vec4 rg = shade_rings(p_rp, d, t_rp, u_sun_dir, u_cam_pos.z, shadow_penumbra(p_rp, u_sun_dir), -1.0, lit_blend);
+      col = rg.rgb + (1.0 - rg.a) * col;
+    }
   }
   return col;
 }
@@ -754,6 +846,208 @@ void main() {
     acc += trace_ray(d);
   }
   fragColor = vec4(acc / float(n_samp), 1.0);
+}`;
+
+const VS_BOULDERS = `#version 300 es
+precision highp float;
+in vec3 in_pos;
+in vec3 in_normal;
+in vec3 in_inst_pos;
+in vec4 in_inst_props;
+
+uniform vec3 u_e_rad;
+uniform vec3 u_e_pro;
+uniform vec3 u_fwd;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec2 u_half_tan;
+uniform vec2 u_res;
+uniform vec2 u_jitter;
+uniform float u_r_cam_km;
+uniform float u_h_m;
+uniform float u_phase_x;
+uniform float u_phase_y;
+uniform float u_omega0;
+uniform float u_time;
+uniform float u_r_min;
+uniform float u_r_max;
+uniform float u_box_xy;
+uniform vec2 u_offset_xy;
+uniform float u_min_radius;
+uniform float u_rad_scale;
+uniform vec2 u_fade_in;
+uniform vec2 u_fade_out;
+uniform sampler2D u_ring_props;
+uniform sampler2D u_ring_color;
+
+out vec3 v_world_n;
+out vec3 v_obj_pos;
+out vec3 v_ring_col;
+out float v_tau_ring;
+out float v_z_m;
+out float v_r_km;
+out float v_seed;
+out vec3 v_to_cam;
+out float v_vis_view;
+
+float hash1(float n) { return fract(sin(n) * 43758.5453123); }
+
+mat3 rot_axis(vec3 axis, float ang) {
+  float c = cos(ang), s = sin(ang), oc = 1.0 - c;
+  return mat3(
+    oc*axis.x*axis.x + c,           oc*axis.x*axis.y - axis.z*s,  oc*axis.x*axis.z + axis.y*s,
+    oc*axis.x*axis.y + axis.z*s,    oc*axis.y*axis.y + c,         oc*axis.y*axis.z - axis.x*s,
+    oc*axis.x*axis.z - axis.y*s,    oc*axis.y*axis.z + axis.x*s,  oc*axis.z*axis.z + c
+  );
+}
+
+void main() {
+  if (in_inst_props.x < u_min_radius) { gl_Position = vec4(2.0); return; }
+
+  float raw_x = in_inst_pos.x * u_box_xy - u_phase_x;
+  float dx_tile = mod(raw_x + 0.5 * u_box_xy, u_box_xy) - 0.5 * u_box_xy;
+  float dx_m = dx_tile + u_offset_xy.x;
+  float raw_y = in_inst_pos.y * u_box_xy - u_phase_y - 1.5 * u_omega0 * dx_m * u_time;
+  float dy_tile = mod(raw_y + 0.5 * u_box_xy, u_box_xy) - 0.5 * u_box_xy;
+  float dy_m = dy_tile + u_offset_xy.y;
+  float z_m = in_inst_pos.z;
+
+  float r_km = u_r_cam_km + dx_m * 0.001;
+  if (r_km < u_r_min || r_km > u_r_max) { gl_Position = vec4(2.0); return; }
+  float u = (r_km - u_r_min) / (u_r_max - u_r_min);
+  float tau = texture(u_ring_props, vec2(u, 0.5)).x;
+  if (in_inst_props.w > clamp(tau / 2.2, 0.0, 1.0) || tau < 0.02) { gl_Position = vec4(2.0); return; }
+
+  vec3 center_rel = dx_m * u_e_rad + dy_m * u_e_pro + (z_m - u_h_m) * vec3(0.0, 0.0, 1.0);
+  float dist_m = length(center_rel);
+  float cz_center = dot(center_rel, u_fwd);
+  float radius = in_inst_props.x * u_rad_scale;
+
+  float phi_cam = 0.5 * (1.0 + tanh(clamp(u_h_m / 6.5, -12.0, 12.0)));
+  float phi_b = 0.5 * (1.0 + tanh(clamp(z_m / 6.5, -12.0, 12.0)));
+  float f_between = abs(phi_b - phi_cam);
+  float mu_view = max(abs(z_m - u_h_m) / max(dist_m, 1.0), 0.22);
+  float outside_w = smoothstep(12.0, 32.0, abs(u_h_m));
+  float dist_occ = mix(smoothstep(30.0, 220.0, dist_m), 1.0, outside_w);
+  float tau_view = 0.70 * tau * f_between * dist_occ / mu_view;
+  float vis_view = exp(-tau_view);
+  if (vis_view < 0.08) { gl_Position = vec4(2.0); return; }
+
+  float lod_in = (u_fade_in.y > u_fade_in.x) ? smoothstep(u_fade_in.x, u_fade_in.y, dist_m) : 1.0;
+  float lod_out = 1.0 - smoothstep(u_fade_out.x, u_fade_out.y, dist_m);
+  float lod = lod_in * lod_out * smoothstep(0.08, 0.35, vis_view);
+  if (lod <= 0.005 || cz_center < -radius * 2.5 || dist_m > u_fade_out.y + 10.0) { gl_Position = vec4(2.0); return; }
+
+  float seed = in_inst_props.y;
+  vec3 stretch = vec3(0.72 + 0.55*hash1(seed+1.3), 0.72 + 0.55*hash1(seed+2.7), 0.65 + 0.50*hash1(seed+4.1));
+  vec3 axis = normalize(vec3(hash1(seed+5.1)-0.5, hash1(seed+7.3)-0.5, hash1(seed+9.7)-0.5) + vec3(0.001,0.002,0.003));
+  mat3 R = rot_axis(axis, hash1(seed+11.1)*6.283185 + in_inst_props.z*u_time);
+
+  vec3 local_pos = R * (in_pos * stretch * (radius * lod));
+  vec3 v_rel = center_rel + local_pos;
+  float cx = dot(v_rel, u_right), cy = dot(v_rel, u_up), cz = dot(v_rel, u_fwd);
+  const float NEAR = 0.5, FAR = 6500.0;
+  float clip_z = ((FAR + NEAR) * cz - 2.0 * FAR * NEAR) / (FAR - NEAR);
+  vec2 jit_ndc = (u_jitter - 0.5) * (2.0 / max(u_res, vec2(1.0)));
+
+  gl_Position = vec4(cx / u_half_tan.x + jit_ndc.x * cz, cy / u_half_tan.y + jit_ndc.y * cz, clip_z, max(cz, 0.05));
+  v_world_n = normalize(R * (in_normal / stretch));
+  v_obj_pos = in_pos * stretch;
+  v_ring_col = texture(u_ring_color, vec2(u, 0.5)).rgb;
+  v_tau_ring = tau;
+  v_z_m = z_m;
+  v_r_km = r_km;
+  v_seed = seed;
+  v_to_cam = -center_rel / max(dist_m, 1e-3);
+  v_vis_view = vis_view;
+}`;
+
+const FS_BOULDERS = `#version 300 es
+precision highp float;
+in vec3 v_world_n;
+in vec3 v_obj_pos;
+in vec3 v_ring_col;
+in float v_tau_ring;
+in float v_z_m;
+in float v_r_km;
+in float v_seed;
+in vec3 v_to_cam;
+in float v_vis_view;
+
+uniform vec3 u_sun_dir;
+uniform vec3 u_e_rad;
+uniform vec3 u_cam_pos;
+out vec4 fragColor;
+
+const float A_EQ = 60268.0, B_POL = 54364.0;
+
+float hash3(vec3 p) {
+  uvec3 ip = uvec3(ivec3(floor(p)));
+  uint n = ip.x * 374761393u + ip.y * 668265263u + ip.z * 2147483647u;
+  n = (n ^ (n >> 13u)) * 1274126177u;
+  n = n ^ (n >> 16u);
+  return float(n & 0x00FFFFFFu) / 16777216.0;
+}
+float vnoise(vec3 p) {
+  vec3 i = floor(p), f = fract(p), u = f*f*f*(f*(f*6.0-15.0)+10.0);
+  return 2.0 * mix(
+    mix(mix(hash3(i+vec3(0,0,0)), hash3(i+vec3(1,0,0)), u.x), mix(hash3(i+vec3(0,1,0)), hash3(i+vec3(1,1,0)), u.x), u.y),
+    mix(mix(hash3(i+vec3(0,0,1)), hash3(i+vec3(1,0,1)), u.x), mix(hash3(i+vec3(0,1,1)), hash3(i+vec3(1,1,1)), u.x), u.y), u.z
+  ) - 1.0;
+}
+float shadow_penumbra(vec3 orig, vec3 d) {
+  float k = A_EQ / B_POL;
+  vec3 o = vec3(orig.x, orig.y, orig.z * k), e = vec3(d.x, d.y, d.z * k);
+  float qa = dot(e, e), qb = 2.0 * dot(o, e), tc = -qb / (2.0 * qa);
+  if (tc <= 0.0) return 1.0;
+  float bp = sqrt(max(dot(o, o) - (qb*qb)/(4.0*qa), 0.0));
+  float w = max(tc, 1.0) * 4.89e-4;
+  float u = clamp((bp - (A_EQ - w)) / (2.0 * w), 0.0, 1.0);
+  return u * u * (3.0 - 2.0 * u);
+}
+
+void main() {
+  vec3 n = normalize(v_world_n);
+  vec3 np = v_obj_pos * 4.5 + vec3(v_seed * 0.13);
+  float e = 0.08, f0 = vnoise(np) + 0.45 * vnoise(np * 2.3);
+  vec3 grad = vec3(
+    (vnoise(np+vec3(e,0,0)) + 0.45*vnoise((np+vec3(e,0,0))*2.3)) - f0,
+    (vnoise(np+vec3(0,e,0)) + 0.45*vnoise((np+vec3(0,e,0))*2.3)) - f0,
+    (vnoise(np+vec3(0,0,e)) + 0.45*vnoise((np+vec3(0,0,e))*2.3)) - f0
+  ) / e;
+  n = normalize(n - 0.16 * (grad - n * dot(grad, n)));
+
+  vec3 view_dir = normalize(v_to_cam);
+  float ndotl = max(dot(n, u_sun_dir), 0.0);
+  float ndotv = max(dot(n, view_dir), 0.05);
+  float wrap = max((dot(n, u_sun_dir) + 0.12) / 1.12, 0.0);
+  float rough_diff = mix(ndotl, wrap * 0.72, 0.25);
+  vec3 h_vec = normalize(u_sun_dir + view_dir);
+  float frost_spec = 0.14 * pow(max(dot(n, h_vec), 0.0), 14.0) * ndotl;
+  float rim = 0.08 * pow(1.0 - ndotv, 3.0) * wrap;
+
+  float in_sun = shadow_penumbra(u_cam_pos, u_sun_dir);
+  float sun_sign = (u_sun_dir.z < 0.0) ? -1.0 : 1.0;
+  float depth_sun = 0.5 * (1.0 - tanh(clamp((sun_sign * v_z_m) / 6.5, -10.0, 10.0)));
+  float mu0_eff = max(abs(u_sun_dir.z), 0.15);
+  float tau_sun = 0.42 * v_tau_ring * depth_sun / mu0_eff;
+  float self_atten = exp(-tau_sun);
+
+  float fwd_phase = pow(max(dot(-view_dir, u_sun_dir), 0.0), 2.0);
+  float wrap_sss = max((dot(n, u_sun_dir) + 0.55) / 1.55, 0.0);
+  float ice_sss = (0.28 * wrap_sss + 0.24 * fwd_phase * (0.45 + 0.55 * pow(1.0 - ndotv, 1.8))) * in_sun * self_atten;
+
+  float sun_facing = max(dot(-u_e_rad, u_sun_dir), 0.0);
+  float sat_hem = max(dot(n, -u_e_rad) * 0.5 + 0.5, 0.0);
+  float pl_shine = 0.075 * (0.2 + 0.8 * sun_facing) * pow(A_EQ / max(v_r_km, A_EQ), 2.0) * sat_hem;
+  float lit_sheet = exp(-1.1 * v_tau_ring * depth_sun);
+  float hemi_ring = 0.65 + 0.35 * dot(n, vec3(0.0, 0.0, -sun_sign));
+  float ice_bounce = 0.38 * in_sun * (0.04 + 0.96 * lit_sheet) * hemi_ring;
+
+  vec3 albedo = v_ring_col * (0.88 + 0.12 * f0);
+  vec3 lit = albedo * (1.95 * (rough_diff + frost_spec + rim) * in_sun * self_atten + ice_sss + ice_bounce)
+           + albedo * vec3(1.0, 0.84, 0.58) * pl_shine;
+  fragColor = vec4(lit, 1.0);
 }`;
 
 const FS_ACCUM = `#version 300 es
@@ -850,10 +1144,11 @@ function linkProg(vsSrc, fsSrc, label) {
   return p;
 }
 
-let progStars, progRay, progAccum, progBlur, progPost;
+let progStars, progRay, progBoulders, progAccum, progBlur, progPost;
 try {
   progStars = linkProg(VS_STARS, FS_STARS, "Stars");
   progRay = linkProg(VS_FULL, FS_RAY, "RayCast");
+  progBoulders = linkProg(VS_BOULDERS, FS_BOULDERS, "Boulders");
   progAccum = linkProg(VS_FULL, FS_ACCUM, "Accum");
   progBlur = linkProg(VS_FULL, FS_BLUR, "BloomBlur");
   progPost = linkProg(VS_FULL, FS_POST, "PostACES");
@@ -900,7 +1195,103 @@ gl.vertexAttribPointer(locCi, 1, gl.FLOAT, false, 20, 16);
 
 const vaoEmpty = gl.createVertexArray();
 
-function makeFBO(w, h) {
+// Build 1-level displaced icosphere + 16,000 instanced ice blocks directly in JS
+function buildBoulderBuffers(nInst = 16000) {
+  const phi = (1 + Math.sqrt(5)) * 0.5;
+  let verts = [
+    [-1,phi,0],[1,phi,0],[-1,-phi,0],[1,-phi,0],
+    [0,-1,phi],[0,1,phi],[0,-1,-phi],[0,1,-phi],
+    [phi,0,-1],[phi,0,1],[-phi,0,-1],[-phi,0,1]
+  ].map(norm);
+  let faces = [
+    [0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],
+    [1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+    [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],
+    [4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]
+  ];
+  const midCache = new Map();
+  const mid = (a, b) => {
+    const k = a < b ? `${a}_${b}` : `${b}_${a}`;
+    if (midCache.has(k)) return midCache.get(k);
+    const m = norm([verts[a][0]+verts[b][0], verts[a][1]+verts[b][1], verts[a][2]+verts[b][2]]);
+    const idx = verts.length; verts.push(m); midCache.set(k, idx); return idx;
+  };
+  const nf = [];
+  for (const [a, b, c] of faces) {
+    const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+    nf.push([a,ab,ca],[b,bc,ab],[c,ca,bc],[ab,bc,ca]);
+  }
+  faces = nf;
+  verts = verts.map(v => {
+    const d = 1 + 0.16*Math.sin(3.7*v[0]+1.9*v[1]-2.3*v[2]) + 0.10*Math.cos(6.1*v[1]+5.3*v[2]+0.7) + 0.06*Math.sin(11.3*v[0]-8.7*v[2]+2.1);
+    return [v[0]*d, v[1]*d, v[2]*d];
+  });
+  const normals = verts.map(() => [0, 0, 0]);
+  for (const [a, b, c] of faces) {
+    const e1 = [verts[b][0]-verts[a][0], verts[b][1]-verts[a][1], verts[b][2]-verts[a][2]];
+    const e2 = [verts[c][0]-verts[a][0], verts[c][1]-verts[a][1], verts[c][2]-verts[a][2]];
+    const fn = cross(e1, e2);
+    for (const i of [a, b, c]) { normals[i][0]+=fn[0]; normals[i][1]+=fn[1]; normals[i][2]+=fn[2]; }
+  }
+  const vArr = new Float32Array(verts.length * 6);
+  for (let i = 0; i < verts.length; i++) {
+    const nn = norm(normals[i]);
+    vArr.set([...verts[i], ...nn], i * 6);
+  }
+  const iArr = new Uint16Array(faces.flat());
+
+  // Deterministic PRNG (Mulberry32)
+  let s = 20261213;
+  const rnd = () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const randn = () => Math.sqrt(-2 * Math.log(Math.max(rnd(), 1e-7))) * Math.cos(6.283185 * rnd());
+
+  const instPos = new Float32Array(nInst * 3);
+  const instProps = new Float32Array(nInst * 4);
+  for (let i = 0; i < nInst; i++) {
+    instPos[i*3] = rnd();
+    instPos[i*3+1] = rnd();
+    instPos[i*3+2] = Math.max(-16, Math.min(16, randn() * 5.5));
+    const rad = Math.min(7.5, 0.25 * Math.pow(1.0 - rnd() * 0.9995, -1 / 1.9));
+    instProps[i*4] = rad;
+    instProps[i*4+1] = rnd() * 1000;
+    instProps[i*4+2] = 0.05 + rnd() * 0.30;
+    instProps[i*4+3] = rnd();
+  }
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vboM = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vboM);
+  gl.bufferData(gl.ARRAY_BUFFER, vArr, gl.STATIC_DRAW);
+  const lPos = gl.getAttribLocation(progBoulders, "in_pos");
+  const lNrm = gl.getAttribLocation(progBoulders, "in_normal");
+  gl.enableVertexAttribArray(lPos); gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(lNrm); gl.vertexAttribPointer(lNrm, 3, gl.FLOAT, false, 24, 12);
+
+  const iboM = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iboM);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, iArr, gl.STATIC_DRAW);
+
+  const vboIP = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vboIP);
+  gl.bufferData(gl.ARRAY_BUFFER, instPos, gl.STATIC_DRAW);
+  const lIP = gl.getAttribLocation(progBoulders, "in_inst_pos");
+  gl.enableVertexAttribArray(lIP); gl.vertexAttribPointer(lIP, 3, gl.FLOAT, false, 12, 0);
+  gl.vertexAttribDivisor(lIP, 1);
+
+  const vboIPr = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vboIPr);
+  gl.bufferData(gl.ARRAY_BUFFER, instProps, gl.STATIC_DRAW);
+  const lIPr = gl.getAttribLocation(progBoulders, "in_inst_props");
+  gl.enableVertexAttribArray(lIPr); gl.vertexAttribPointer(lIPr, 4, gl.FLOAT, false, 16, 0);
+  gl.vertexAttribDivisor(lIPr, 1);
+
+  gl.bindVertexArray(null);
+  return { vao, idxCount: iArr.length, nInst };
+}
+const boulders = buildBoulderBuffers(16000);
+
+function makeFBO(w, h, withDepth = false) {
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
@@ -911,11 +1302,18 @@ function makeFBO(w, h) {
   const fbo = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  let depthRb = null;
+  if (withDepth) {
+    depthRb = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+  }
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
     throw new Error("HDR Framebuffer incomplete");
   }
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  return { tex, fbo, w, h };
+  return { tex, fbo, depthRb, w, h };
 }
 
 let fboStars, fboHdr, fboAccum0, fboAccum1, fboBTmp, fboBTight, fboBWide;
@@ -938,11 +1336,11 @@ function resize() {
   canvas.height = h;
   const bw = Math.max(160, w >> 1), bh = Math.max(90, h >> 1);
   [fboStars, fboHdr, fboAccum0, fboAccum1, fboBTmp, fboBTight, fboBWide].forEach(f => {
-    if (f) { gl.deleteTexture(f.tex); gl.deleteFramebuffer(f.fbo); }
+    if (f) { gl.deleteTexture(f.tex); if (f.depthRb) gl.deleteRenderbuffer(f.depthRb); gl.deleteFramebuffer(f.fbo); }
   });
   try {
     fboStars = makeFBO(w, h);
-    fboHdr = makeFBO(w, h);
+    fboHdr = makeFBO(w, h, true);
     fboAccum0 = makeFBO(w, h);
     fboAccum1 = makeFBO(w, h);
     fboBTmp = makeFBO(bw, bh);
@@ -967,17 +1365,21 @@ const PRESETS = {
   overview: { r_km: 403325, theta: 118, h_km: -162955, yaw: 0.0,    pitch: 22.0,  roll: 0,   fl: 42, bsun: -8.7, exp: 1.04, stars: 0.015 },
   night:    { r_km: 125000, theta: 128, h_km: -14000,  yaw: -12.0,  pitch: 5.0,   roll: -6,  fl: 35, bsun: -8.7, exp: 1.45, stars: 0.65  },
   unlit:    { r_km: 403325, theta: 118, h_km: 162955,  yaw: 0.0,    pitch: -22.0, roll: 0,   fl: 42, bsun: -8.7, exp: 1.15, stars: 0.02  },
-  close:    { r_km: 111600, theta: 90,  h_km: -1000,   yaw: -35.0,  pitch: 3.0,   roll: -6,  fl: 35, bsun: -8.7, exp: 1.04, stars: 0.015 },
+  close:    { r_km: 111600, theta: 90,  h_km: -1.0,    yaw: -45.74, pitch: 8.0,   roll: -10, fl: 40, bsun: -8.7, exp: 1.04, stars: 0.015 },
+  inside:   { r_km: 111600, theta: 90,  h_km: -0.035,  yaw: -36.0,  pitch: 8.0,   roll: -8,  fl: 35, bsun: -8.7, exp: 1.04, stars: 0.015 },
+  above:    { r_km: 111600, theta: 90,  h_km: 0.035,   yaw: -38.0,  pitch: -8.0,  roll: -6,  fl: 35, bsun: -8.7, exp: 1.04, stars: 0.015 },
 };
 
-const H_MAX_LOG = Math.log10(170001);
+const H_SCALE = 200.0;
+const H_MAX_LOG = Math.log10(170000 * H_SCALE + 1);
 function sliderToH(s) {
-  const h = Math.sign(s) * (Math.pow(170001, Math.abs(s) / 100) - 1);
-  if (Math.abs(h) < 0.5) return s < 0 ? -0.5 : 0.5;
-  return Math.round(h * 10) / 10;
+  if (Math.abs(s) < 0.05) return 0.0;
+  const h = Math.sign(s) * (Math.pow(10, (Math.abs(s) / 100) * H_MAX_LOG) - 1) / H_SCALE;
+  return Math.round(h * 10000) / 10000;
 }
 function hToSlider(h) {
-  return Math.sign(h) * 100 * Math.log10(Math.min(Math.abs(h), 170000) + 1) / H_MAX_LOG;
+  if (h === 0) return 0;
+  return Math.sign(h) * 100 * Math.log10(Math.min(Math.abs(h), 170000) * H_SCALE + 1) / H_MAX_LOG;
 }
 
 const CONTROLS = ["r_km", "theta", "h_km", "roll", "fl", "bsun", "exp", "stars"];
@@ -986,7 +1388,7 @@ function syncInputs() {
     const sl = document.getElementById(k), nm = document.getElementById(k + "_num");
     if (k === "h_km") {
       if (sl) sl.value = hToSlider(S.h_km);
-      if (nm) nm.value = Math.round(S.h_km * 10) / 10;
+      if (nm) nm.value = Math.round(S.h_km * 10000) / 10000;
     } else {
       if (sl) sl.value = S[k];
       if (nm) nm.value = S[k];
@@ -998,13 +1400,12 @@ for (const k of CONTROLS) {
   if (k === "h_km") {
     sl.addEventListener("input", () => {
       S.h_km = sliderToH(parseFloat(sl.value));
-      nm.value = Math.round(S.h_km * 10) / 10;
+      nm.value = S.h_km;
       requestRender(true);
     });
     nm.addEventListener("change", () => {
       let v = parseFloat(nm.value);
       if (isNaN(v)) v = -10000;
-      if (Math.abs(v) < 0.5) v = v < 0 ? -0.5 : 0.5;
       S.h_km = Math.max(-500000, Math.min(500000, v));
       sl.value = hToSlider(S.h_km);
       nm.value = S.h_km;
@@ -1024,7 +1425,12 @@ function crossPlane() {
 }
 function setVal(k, v) { S[k] = v; syncInputs(); requestRender(true); }
 function wrap180(a) { return ((a + 180) % 360 + 360) % 360 - 180; }
-function applyPreset(name) { Object.assign(S, PRESETS[name]); syncInputs(); requestRender(true); }
+function applyPreset(name) {
+  Object.assign(S, PRESETS[name]);
+  document.querySelectorAll("[data-preset]").forEach(b => b.classList.toggle("primary", b.dataset.preset === name));
+  syncInputs();
+  requestRender(true);
+}
 function togglePlay() {
   S.playing = !S.playing;
   const b = document.getElementById("playBtn");
@@ -1126,9 +1532,19 @@ function drawFrame(samples, doAccum) {
     gl.disable(gl.BLEND);
   }
 
+  const nearBoulders = Math.abs(S.h_km) < 4.0 ? 1 : 0;
+  const eRad = [Math.cos(th), Math.sin(th), 0];
+  const ePro = [-Math.sin(th), Math.cos(th), 0];
+  const omega0 = Math.sqrt(37931206.0 / Math.pow(Math.max(S.r_km, 60268.0), 3));
+  const wakePhaseX = ((S.r_km % 32.0) + 32.0) % 32.0;
+  const wakePhaseY = (((S.r_km * th) % 32.0) + 32.0) % 32.0;
+
   // 2. Ray-cast Saturn & rings -> fboHdr
   gl.bindFramebuffer(gl.FRAMEBUFFER, fboHdr.fbo);
   gl.viewport(0, 0, w, h);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clearDepth(1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.useProgram(progRay);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texProps);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texColor);
@@ -1147,11 +1563,80 @@ function drawFrame(samples, doAccum) {
   gl.uniform1f(gl.getUniformLocation(progRay, "u_time"), S.tSec);
   gl.uniform1i(gl.getUniformLocation(progRay, "u_samples"), samples);
   gl.uniform2f(gl.getUniformLocation(progRay, "u_jitter"), jitter[0], jitter[1]);
+  gl.uniform1i(gl.getUniformLocation(progRay, "u_near_boulders"), nearBoulders);
   gl.uniform2f(gl.getUniformLocation(progRay, "u_res"), w, h);
   gl.uniform1f(gl.getUniformLocation(progRay, "u_r_min"), R_MIN);
   gl.uniform1f(gl.getUniformLocation(progRay, "u_r_max"), R_MAX);
+  gl.uniform2f(gl.getUniformLocation(progRay, "u_wake_phase"), wakePhaseX, wakePhaseY);
+  gl.uniform3fv(gl.getUniformLocation(progRay, "u_e_rad"), eRad);
+  gl.uniform3fv(gl.getUniformLocation(progRay, "u_e_pro"), ePro);
+  gl.uniform1f(gl.getUniformLocation(progRay, "u_r_cam_km"), S.r_km);
+  gl.uniform1f(gl.getUniformLocation(progRay, "u_omega0"), omega0);
   gl.bindVertexArray(vaoEmpty);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // 2a. Two-tier instanced 3D ice boulders when near/inside the ring plane (|h| < 4.0 km)
+  if (nearBoulders === 1) {
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.depthFunc(gl.LEQUAL);
+    const hM = S.h_km * 1000.0;
+
+    gl.useProgram(progBoulders);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_e_rad"), eRad);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_e_pro"), ePro);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_fwd"), fwd);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_right"), right);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_up"), up);
+    gl.uniform2f(gl.getUniformLocation(progBoulders, "u_half_tan"), tx, ty);
+    gl.uniform2f(gl.getUniformLocation(progBoulders, "u_res"), w, h);
+    gl.uniform2f(gl.getUniformLocation(progBoulders, "u_jitter"), jitter[0], jitter[1]);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_r_cam_km"), S.r_km);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_h_m"), hM);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_omega0"), omega0);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_time"), S.tSec);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_r_min"), R_MIN);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_r_max"), R_MAX);
+    gl.uniform1i(gl.getUniformLocation(progBoulders, "u_ring_props"), 0);
+    gl.uniform1i(gl.getUniformLocation(progBoulders, "u_ring_color"), 1);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_sun_dir"), sunDir);
+    gl.uniform3fv(gl.getUniformLocation(progBoulders, "u_cam_pos"), camPos);
+    gl.bindVertexArray(boulders.vao);
+
+    if (Math.abs(S.h_km) < 1.2) {
+      const BOX_XY = 1100.0;
+      const phaseX = ((S.r_km * 1000.0) % BOX_XY + BOX_XY) % BOX_XY;
+      const phaseY = ((S.r_km * 1000.0 * th) % BOX_XY + BOX_XY) % BOX_XY;
+      gl.uniform1f(gl.getUniformLocation(progBoulders, "u_box_xy"), BOX_XY);
+      gl.uniform2f(gl.getUniformLocation(progBoulders, "u_offset_xy"), 0.0, 0.0);
+      gl.uniform1f(gl.getUniformLocation(progBoulders, "u_phase_x"), phaseX);
+      gl.uniform1f(gl.getUniformLocation(progBoulders, "u_phase_y"), phaseY);
+      gl.uniform1f(gl.getUniformLocation(progBoulders, "u_min_radius"), 0.0);
+      gl.uniform1f(gl.getUniformLocation(progBoulders, "u_rad_scale"), 1.0);
+      gl.uniform2f(gl.getUniformLocation(progBoulders, "u_fade_in"), 0.0, 0.0);
+      gl.uniform2f(gl.getUniformLocation(progBoulders, "u_fade_out"), 380.0, 540.0);
+      gl.drawElementsInstanced(gl.TRIANGLES, boulders.idxCount, gl.UNSIGNED_SHORT, 0, boulders.nInst);
+    }
+
+    const tLook = (hM * fwd[2] < -0.02 * Math.abs(hM)) ? Math.max(0.0, Math.min(2400.0, -hM / fwd[2])) : 1100.0;
+    const offRad = (fwd[0] * eRad[0] + fwd[1] * eRad[1]) * tLook;
+    const offPro = (fwd[0] * ePro[0] + fwd[1] * ePro[1]) * tLook;
+    const BOX_FAR = 4800.0;
+    const phaseFarX = ((S.r_km * 1000.0 + offRad) % BOX_FAR + BOX_FAR) % BOX_FAR;
+    const phaseFarY = ((S.r_km * 1000.0 * th + offPro) % BOX_FAR + BOX_FAR) % BOX_FAR;
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_box_xy"), BOX_FAR);
+    gl.uniform2f(gl.getUniformLocation(progBoulders, "u_offset_xy"), offRad, offPro);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_phase_x"), phaseFarX);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_phase_y"), phaseFarY);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_min_radius"), 1.2);
+    gl.uniform1f(gl.getUniformLocation(progBoulders, "u_rad_scale"), 1.35);
+    gl.uniform2f(gl.getUniformLocation(progBoulders, "u_fade_in"), 340.0, 500.0);
+    gl.uniform2f(gl.getUniformLocation(progBoulders, "u_fade_out"), 2400.0, 4200.0);
+    gl.drawElementsInstanced(gl.TRIANGLES, boulders.idxCount, gl.UNSIGNED_SHORT, 0, boulders.nInst);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+  }
 
   // 2b. Progressive HDR temporal accumulation when idle
   let hdrTex = fboHdr.tex;
@@ -1208,12 +1693,14 @@ function drawFrame(samples, doAccum) {
   const ms = performance.now() - t0;
   fpsSmooth = fpsSmooth * 0.85 + Math.min(999, 1000 / Math.max(ms, 0.5)) * 0.15;
 
+  const hDisp = Math.abs(S.h_km) < 1.0 ? `${(S.h_km * 1000).toFixed(1)} m` : `${S.h_km.toFixed(0)} km`;
+  const iceBadge = Math.abs(S.h_km) < 1.2 ? " [3D Ice · Near+Mid]" : (nearBoulders ? " [3D Ice · Mid]" : "");
   const aaLabel = doAccum ? `${accumCount}/64× Halton` : `${samples}×`;
   const hfov = (2 * Math.atan(tx) * 180 / Math.PI).toFixed(1);
   const vfov = (2 * Math.atan(ty) * 180 / Math.PI).toFixed(1);
   hud.innerHTML =
     `<b>${gpuName.slice(0, 38)}</b> · ${w}×${h} · ${aaLabel} · ${ms.toFixed(1)} ms<br>` +
-    `Pos: r=${S.r_km.toFixed(0)} km, θ=${S.theta.toFixed(1)}°, h=${S.h_km.toFixed(0)} km<br>` +
+    `Pos: r=${S.r_km.toFixed(0)} km, θ=${S.theta.toFixed(1)}°, h=${hDisp}${iceBadge}<br>` +
     `Aim: yaw=${S.yaw.toFixed(2)}°, pitch=${S.pitch >= 0 ? "+" : ""}${S.pitch.toFixed(2)}°, roll=${S.roll.toFixed(0)}°<br>` +
     `Lens: ${S.fl.toFixed(0)} mm (16:9) · FOV ${hfov}°×${vfov}° · Sun B☉=${S.bsun.toFixed(1)}° · t=${(S.tSec/60).toFixed(1)}m`;
 
@@ -1223,8 +1710,12 @@ function drawFrame(samples, doAccum) {
     position: {
       r_km: +S.r_km.toFixed(1),
       theta_deg: +S.theta.toFixed(2),
-      h_km: +S.h_km.toFixed(1),
-      xyz_km: [+camPos[0].toFixed(1), +camPos[1].toFixed(1), +camPos[2].toFixed(1)],
+      h_km: Math.abs(S.h_km) < 10 ? +S.h_km.toFixed(4) : +S.h_km.toFixed(1),
+      xyz_km: [
+        +camPos[0].toFixed(1),
+        +camPos[1].toFixed(1),
+        Math.abs(camPos[2]) < 10 ? +camPos[2].toFixed(4) : +camPos[2].toFixed(1),
+      ],
     },
     orientation: {
       yaw_deg: +S.yaw.toFixed(2),
@@ -1285,23 +1776,28 @@ window.addEventListener("keydown", e => {
   else if (e.key === "e") setVal("roll", wrap180(S.roll + 5));
   else if (e.key === "r" || e.key === "PageUp") {
     e.preventDefault();
-    const stepH = Math.max(5, Math.abs(S.h_km) * 0.12);
-    let nh = S.h_km + stepH;
-    if (S.h_km < 0 && nh >= 0) nh = 5;
-    setHeight(Math.min(500000, Math.round(nh * 10) / 10));
+    const ah = Math.abs(S.h_km);
+    const stepH = ah < 0.05 ? 0.005 : (ah < 0.5 ? 0.025 : (ah < 5.0 ? 0.15 : ah * 0.12));
+    const nh = Math.round((S.h_km + stepH) * 10000) / 10000;
+    setHeight(Math.min(500000, nh));
     return;
   } else if (e.key === "f" || e.key === "PageDown") {
     e.preventDefault();
-    const stepH = Math.max(5, Math.abs(S.h_km) * 0.12);
-    let nh = S.h_km - stepH;
-    if (S.h_km > 0 && nh <= 0) nh = -5;
-    setHeight(Math.max(-500000, Math.round(nh * 10) / 10));
+    const ah = Math.abs(S.h_km);
+    const stepH = ah < 0.05 ? 0.005 : (ah < 0.5 ? 0.025 : (ah < 5.0 ? 0.15 : ah * 0.12));
+    const nh = Math.round((S.h_km - stepH) * 10000) / 10000;
+    setHeight(Math.max(-500000, nh));
     return;
   } else if (e.key === " ") { e.preventDefault(); togglePlay(); return; }
   else return;
   requestRender(true);
 });
 
+const initPreset = new URLSearchParams(window.location.search).get("preset");
+if (initPreset && PRESETS[initPreset]) {
+  Object.assign(S, PRESETS[initPreset]);
+  document.querySelectorAll("[data-preset]").forEach(b => b.classList.toggle("primary", b.dataset.preset === initPreset));
+}
 syncInputs();
 resize();
 </script>
