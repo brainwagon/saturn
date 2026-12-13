@@ -12,7 +12,9 @@ Uses physical parameters from docs/research/saturn-physical-parameters.md:
 Example epoch: 2026-12-13 (Sun at B_sun ≈ -8.7°, south of the ring plane).
 """
 
+import argparse
 from pathlib import Path
+import shutil
 import time
 
 import matplotlib
@@ -20,6 +22,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+
+from atmosphere import march_limb_atmosphere, shade_planet_atmosphere
+from rings import ring_properties, shade_rings
 
 OUT = Path(__file__).resolve().parent.parent / "diagrams"
 OUT.mkdir(exist_ok=True)
@@ -30,100 +35,23 @@ B_POL = 54_364.0
 B_SUN_DEG = -8.7  # ~1.61 yr after 2025-05-06 equinox, sin(B) = -sin(26.73)*sin(19.6°)
 
 
-def ring_properties(r):
-    """Return (tau, albedo, rgb) arrays for ring-plane radii r (km)."""
-    tau = np.zeros_like(r, dtype=float)
-    alb = np.zeros_like(r, dtype=float)
-    rgb = np.zeros(r.shape + (3,), dtype=float)
-
-    # D ring (66,900 - 74,491): very faint dust
-    m = (r >= 66_900) & (r < 74_491)
-    tau[m] = 5e-4
-    alb[m] = 0.20
-    rgb[m] = [0.65, 0.65, 0.70]
-
-    # C ring (74,491 - 91,975): translucent, darker, neutral-grey
-    m = (r >= 74_491) & (r < 91_975)
-    # Subtle plateaus + radial variation
-    x = (r[m] - 74_491) / (91_975 - 74_491)
-    tau[m] = 0.08 + 0.14 * (0.5 + 0.5 * np.sin(18 * x)) + 0.08 * (x > 0.65)
-    alb[m] = 0.20
-    rgb[m] = [0.62, 0.60, 0.58]
-
-    # Colombo & Maxwell gaps in C ring
-    for g0, g1 in [(77_748, 77_926), (87_343, 87_610)]:
-        gm = (r >= g0) & (r < g1)
-        tau[gm] = 0.0
-
-    # B ring (91,975 - 117,570): dense, brightest, warm cream-tan
-    m = (r >= 91_975) & (r < 117_570)
-    x = (r[m] - 91_975) / (117_570 - 91_975)
-    # Realistic multi-band structure: B1 inner, dense B3 core (104k-110k), outer B
-    core = np.exp(-((r[m] - 107_000) / 4_500) ** 2)
-    ripple = 0.25 * np.sin(45 * x) + 0.15 * np.cos(110 * x)
-    tau[m] = np.clip(1.4 + 2.4 * core + ripple, 0.6, 4.5)
-    alb[m] = 0.52 + 0.06 * core
-    # Subtle warm tan variation
-    rgb[m] = np.stack([
-        0.99 - 0.03 * np.sin(30 * x),
-        0.91 - 0.05 * np.sin(30 * x),
-        0.74 - 0.06 * np.sin(30 * x),
-    ], axis=-1)
-
-    # Cassini Division (117,570 - 122,050): low tau, greyer, Huygens gap inside
-    m = (r >= 117_570) & (r < 122_050)
-    x = (r[m] - 117_570) / (122_050 - 117_570)
-    tau[m] = 0.06 + 0.08 * (0.5 + 0.5 * np.sin(22 * x))
-    alb[m] = 0.28
-    rgb[m] = [0.68, 0.66, 0.64]
-    gm = (r >= 117_570) & (r < 117_930)  # Huygens Gap
-    tau[gm] = 0.0
-
-    # A ring (122,050 - 136,770): moderate tau, pale tan
-    m = (r >= 122_050) & (r < 136_770)
-    x = (r[m] - 122_050) / (136_770 - 122_050)
-    tau[m] = 0.55 + 0.18 * np.sin(28 * x) + 0.12 * np.cos(70 * x)
-    alb[m] = 0.48
-    rgb[m] = [0.92, 0.84, 0.70]
-
-    # Encke & Keeler gaps in A ring
-    for g0, g1 in [(133_423, 133_745), (136_487, 136_522)]:
-        gm = (r >= g0) & (r < g1)
-        tau[gm] = 0.0
-
-    # F ring (139,826 - 140,612): narrow bright core
-    m = (r >= 139_826) & (r < 140_612)
-    tau[m] = 0.12
-    alb[m] = 0.55
-    rgb[m] = [0.92, 0.88, 0.82]
-
-    return tau, alb, rgb
-
-
-def planet_albedo_color(lat_deg):
-    """Zonal butterscotch/pale-yellow banding + seasonal winter-north blue tint."""
-    # Low-contrast bands typical of Saturn's overlying haze
-    lat = np.radians(lat_deg)
-    band = (
-        0.055 * np.cos(7.0 * lat)
-        + 0.030 * np.sin(15.0 * lat)
-        + 0.015 * np.cos(29.0 * lat)
-    )
-    # Equatorial zone is slightly brighter/creamier; polar region darker
-    eq_bright = 0.08 * np.exp(-(lat_deg / 18.0) ** 2)
-    polar_dark = 0.16 * np.clip((np.abs(lat_deg) - 62.0) / 28.0, 0.0, 1.0)
-
-    base = 0.78 + band + eq_bright - polar_dark
-    # Butterscotch / pale gold base colour
-    r = np.clip(base * 0.99, 0, 1)
-    g = np.clip(base * 0.84, 0, 1)
-    b = np.clip(base * 0.55, 0, 1)
-
-    # Dec 2026: north hemisphere has been in winter/spring-just-starting -> subtle cool tint near north pole
-    winter = np.clip((lat_deg - 45.0) / 45.0, 0.0, 1.0) * 0.12
-    r = np.clip(r - winter * 0.5, 0, 1)
-    b = np.clip(b + winter * 0.9, 0, 1)
-    return np.stack([r, g, b], axis=-1)
+def shadow_penumbra(orig, d):
+    """Return solar transmission [0..1] past Saturn's ellipsoid with ~100 km penumbra."""
+    k = A_EQ / B_POL
+    ox, oy, oz = orig[..., 0], orig[..., 1], orig[..., 2] * k
+    dx, dy, dz = d[..., 0], d[..., 1], d[..., 2] * k
+    qa = dx * dx + dy * dy + dz * dz
+    qb = 2.0 * (ox * dx + oy * dy + oz * dz)
+    qc = ox * ox + oy * oy + oz * oz - A_EQ * A_EQ
+    # Forward toward planet when qb < 0; closest approach squared in scaled sphere
+    t_closest = -qb / (2.0 * qa)
+    b2 = (ox * ox + oy * oy + oz * oz) - (qb * qb) / (4.0 * qa)
+    b_perp = np.sqrt(np.maximum(b2, 0.0))
+    # Sun angular radius at Saturn ~4.89e-4 rad -> penumbra half-width w
+    w = np.maximum(t_closest, 1.0) * 4.89e-4
+    u = np.clip((b_perp - (A_EQ - w)) / (2.0 * w), 0.0, 1.0)
+    smooth = u * u * (3.0 - 2.0 * u)
+    return np.where(t_closest > 0.0, smooth, 1.0)
 
 
 def intersect_ellipsoid(orig, d):
@@ -153,8 +81,101 @@ def intersect_ring_plane(orig, d):
     return np.where(t > 1e-3, t, np.inf)
 
 
-def shade_rays(cam_pos, dirs, sun_el_deg=B_SUN_DEG):
-    """Shade an array of unit ray directions from cam_pos."""
+def _gaussian_blur_2d(img, sigma):
+    """Pure-NumPy separable 2D Gaussian blur for (H, W, C) arrays."""
+    rad = max(int(np.ceil(3.0 * sigma)), 1)
+    k = np.arange(-rad, rad + 1, dtype=np.float64)
+    ker = np.exp(-0.5 * (k / sigma) ** 2)
+    ker /= ker.sum()
+    pad_y = np.pad(img, ((rad, rad), (0, 0), (0, 0)), mode="edge")
+    # Fast vectorized 1D convolution along y then x
+    h, w, c = img.shape
+    vy = np.zeros_like(img)
+    for idx, w_k in enumerate(ker):
+        vy += w_k * pad_y[idx:idx + h, :, :]
+    pad_x = np.pad(vy, ((0, 0), (rad, rad), (0, 0)), mode="edge")
+    out = np.zeros_like(img)
+    for idx, w_k in enumerate(ker):
+        out += w_k * pad_x[:, idx:idx + w, :]
+    return out
+
+
+def apply_camera_optics(hdr, exposure=1.04):
+    """Add 2-scale linear-HDR optical bloom/veiling glare, subtle sensor noise,
+    and ACES Filmic tone mapping.
+    """
+    bright = np.maximum(hdr - 0.55, 0.0)
+    bloom_tight = _gaussian_blur_2d(bright, sigma=5.0)
+    bloom_wide = _gaussian_blur_2d(bright, sigma=32.0)
+    hdr_opt = hdr + 0.10 * bloom_tight + 0.035 * bloom_wide
+
+    # Ultra-subtle deterministic shot/sensor noise to prevent 8-bit gradient banding
+    rng = np.random.default_rng(42)
+    hdr_opt = hdr_opt + rng.normal(0.0, 0.0025, size=hdr_opt.shape)
+    return tonemap_aces(hdr_opt, exposure=exposure)
+
+
+def tonemap_aces(img, exposure=1.04):
+    """ACES Filmic tone mapping (Narkowicz 2015 fit) + sRGB gamma."""
+    x = np.clip(img * exposure, 0.0, None)
+    mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
+    return np.clip(mapped, 0.0, 1.0) ** (1.0 / 2.2)
+
+
+def _ring_shadow_trans_single(p_pts, sun_dir):
+    """Single-ray ring-shadow transmission [0..1] for multi-step ray marching."""
+    t_sh = intersect_ring_plane(p_pts, np.broadcast_to(sun_dir, p_pts.shape))
+    ring_trans = np.ones(len(p_pts), dtype=float)
+    has_rsh = np.isfinite(t_sh)
+    if np.any(has_rsh):
+        p_sh = p_pts[has_rsh] + t_sh[has_rsh, None] * sun_dir
+        r_sh = np.hypot(p_sh[:, 0], p_sh[:, 1])
+        sin_b = max(abs(sun_dir[2]), 1e-4)
+        tau_s, _, _, _ = ring_properties(r_sh)
+        ring_trans[has_rsh] = np.exp(-tau_s / sin_b)
+    return ring_trans
+
+
+def _composite_rings(img, mask, cam_pos, dirs, t_rp, sun_dir):
+    """Composite ring plane hits in `mask` over `img` in-place."""
+    if not np.any(mask):
+        return
+    p_rp = cam_pos + t_rp[mask, None] * dirs[mask]
+    r_rp = np.hypot(p_rp[:, 0], p_rp[:, 1])
+    tau, _, _, _ = ring_properties(r_rp)
+    in_ring = tau > 0
+    if np.any(in_ring):
+        p_r = p_rp[in_ring]
+        d_r = dirs[mask][in_ring]
+        in_sun_soft = shadow_penumbra(p_r, np.broadcast_to(sun_dir, p_r.shape))
+        ring_rad, alpha = shade_rings(p_r, d_r, sun_dir, cam_pos[2], in_sun_soft, A_EQ)
+        bg = img[mask]
+        bg[in_ring] = ring_rad + (1.0 - alpha[:, None]) * bg[in_ring]
+        img[mask] = bg
+
+
+def _ring_shadow_trans(p_pts, sun_dir):
+    """5-point solar-disk ring-shadow transmission [0..1] for points p_pts."""
+    t_sh = intersect_ring_plane(p_pts, np.broadcast_to(sun_dir, p_pts.shape))
+    ring_trans = np.ones(len(p_pts), dtype=float)
+    has_rsh = np.isfinite(t_sh)
+    if np.any(has_rsh):
+        p_sh = p_pts[has_rsh] + t_sh[has_rsh, None] * sun_dir
+        r_sh = np.hypot(p_sh[:, 0], p_sh[:, 1])
+        sin_b = max(abs(sun_dir[2]), 1e-4)
+        dr_sun = (t_sh[has_rsh] * 4.89e-4) / sin_b
+        offsets = (-0.85, -0.45, 0.0, 0.45, 0.85)
+        weights = (0.12, 0.24, 0.28, 0.24, 0.12)
+        tr_acc = np.zeros_like(r_sh)
+        for off, wt in zip(offsets, weights):
+            tau_s, _, _, _ = ring_properties(r_sh + off * dr_sun)
+            tr_acc += wt * np.exp(-tau_s / sin_b)
+        ring_trans[has_rsh] = tr_acc
+    return ring_trans
+
+
+def shade_rays_linear(cam_pos, dirs, sun_el_deg=B_SUN_DEG):
+    """Shade an array of unit ray directions from cam_pos; returns linear HDR RGB."""
     ny, nx, _ = dirs.shape
     se = np.radians(sun_el_deg)
     sun_dir = np.array([np.cos(se), 0.0, np.sin(se)])
@@ -181,92 +202,58 @@ def shade_rays(cam_pos, dirs, sun_el_deg=B_SUN_DEG):
         mu0 = np.clip(np.sum(n * sun_dir, axis=-1), 0.0, 1.0)
         mu_v = np.clip(-np.sum(n * dirs[hit_pl], axis=-1), 1e-4, 1.0)
 
-        # Ring shadow on planet: trace from p_pl toward sun_dir to z=0
-        t_sh = intersect_ring_plane(p_pl, np.broadcast_to(sun_dir, p_pl.shape))
+        # Ring shadow on planet: integrate across the finite solar disk (~3.35 arcmin)
         ring_trans = np.ones(len(p_pl), dtype=float)
-        has_rsh = np.isfinite(t_sh) & (mu0 > 0)
-        if np.any(has_rsh):
-            p_sh = p_pl[has_rsh] + t_sh[has_rsh, None] * sun_dir
-            r_sh = np.hypot(p_sh[:, 0], p_sh[:, 1])
-            tau_sh, _, _ = ring_properties(r_sh)
-            ring_trans[has_rsh] = np.exp(-tau_sh / max(abs(sun_dir[2]), 1e-4))
+        if np.any(mu0 > 0):
+            ring_trans[mu0 > 0] = _ring_shadow_trans(p_pl[mu0 > 0], sun_dir)
 
-        # Minnaert limb darkening (k = 0.78)
-        k_min = 0.78
-        lit = np.where(mu0 > 0, (mu0 ** k_min) * (mu_v ** (k_min - 1.0)), 0.0)
-        lat_deg = np.degrees(np.arctan2(p_pl[:, 2], np.hypot(p_pl[:, 0], p_pl[:, 1])))
-        pl_rgb = planet_albedo_color(lat_deg)
+        img[hit_pl] = shade_planet_atmosphere(
+            p_pl, n, dirs[hit_pl], sun_dir, ring_trans, t_sec=0.0
+        )
 
-        # Very subtle ring-shine fill on dark side near equator
-        ring_fill = 0.012 * np.exp(-(lat_deg / 35.0) ** 2) * (0.4 + 0.6 * mu_v)
-        img[hit_pl] = pl_rgb * (1.05 * lit * ring_trans + ring_fill)[:, None]
+    # 1b. Physical atmospheric limb halo via 6-step ray-march (strict back-to-front order)
+    k = A_EQ / B_POL
+    ox, oy, oz = cam_pos[0], cam_pos[1], cam_pos[2] * k
+    dx_s, dy_s, dz_s = dirs[..., 0], dirs[..., 1], dirs[..., 2] * k
+    qa_s = dx_s * dx_s + dy_s * dy_s + dz_s * dz_s
+    qb_s = 2.0 * (ox * dx_s + oy * dy_s + oz * dz_s)
+    t_closest = -qb_s / (2.0 * qa_s)
+    b2 = (ox * ox + oy * oy + oz * oz) - (qb_s * qb_s) / (4.0 * qa_s)
+    h_km = np.sqrt(np.maximum(b2, 0.0)) - A_EQ
+    hit_halo = (~hit_pl) & (t_closest > 0.0) & (h_km >= 0.0) & (h_km < 420.0)
 
-    # 2. Shade rings and composite over planet/sky wherever ring hit is in front of planet
-    hit_rp = np.isfinite(t_rp) & (t_rp < t_pl)
-    if np.any(hit_rp):
-        p_rp = cam_pos + t_rp[hit_rp, None] * dirs[hit_rp]
-        r_rp = np.hypot(p_rp[:, 0], p_rp[:, 1])
-        tau, alb, r_rgb = ring_properties(r_rp)
-        in_ring = tau > 0
+    # 2. Composite background rings behind the limb halo before marching the halo
+    hit_rp_bg = np.isfinite(t_rp) & (~hit_pl) & hit_halo & (t_rp >= t_closest)
+    _composite_rings(img, hit_rp_bg, cam_pos, dirs, t_rp, sun_dir)
 
-        if np.any(in_ring):
-            p_r = p_rp[in_ring]
-            d_r = dirs[hit_rp][in_ring]
-            tau_r = tau[in_ring]
-            alb_r = alb[in_ring]
-            rgb_r = r_rgb[in_ring]
+    # 3. Ray-march atmospheric limb halo and composite over space / background rings
+    if np.any(hit_halo):
+        r_out = A_EQ + 420.0
+        half_chord = np.sqrt(np.maximum(r_out * r_out - b2[hit_halo], 0.0) / qa_s[hit_halo])
+        t_enter = np.maximum(t_closest[hit_halo] - half_chord, 1e-3)
+        t_exit = t_closest[hit_halo] + half_chord
+        halo_rad, alpha_atm = march_limb_atmosphere(
+            cam_pos, dirs[hit_halo], t_enter, t_exit, sun_dir,
+            A_EQ, B_POL,
+            ring_tau_fn=_ring_shadow_trans,
+            planet_shadow_fn=lambda pts, sdir: shadow_penumbra(pts, np.broadcast_to(sdir, pts.shape)),
+            steps=24,
+        )
+        img[hit_halo] = halo_rad + (1.0 - alpha_atm[:, None]) * img[hit_halo]
 
-            # Planet shadow on rings
-            t_psh = intersect_ellipsoid(p_r, np.broadcast_to(sun_dir, p_r.shape))
-            in_sun = ~np.isfinite(t_psh)
+    # 4. Composite foreground rings in front of planet and limb halo
+    hit_rp_fg = np.isfinite(t_rp) & (t_rp < t_pl) & (~hit_rp_bg)
+    _composite_rings(img, hit_rp_fg, cam_pos, dirs, t_rp, sun_dir)
 
-            mu0 = abs(sun_dir[2])
-            mu = np.clip(np.abs(d_r[:, 2]), 1e-3, 1.0)
-
-            # Same side of ring plane as Sun -> lit face; opposite -> unlit face
-            same_side = (cam_pos[2] * sun_dir[2]) > 0
-            if same_side:
-                # Single-scattering reflection
-                scat = alb_r * (mu0 / (mu + mu0)) * (
-                    1.0 - np.exp(-tau_r * (1.0 / mu + 1.0 / mu0))
-                )
-            else:
-                # Diffuse transmission
-                diff = mu - mu0
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    trans_term = np.where(
-                        np.abs(diff) > 1e-4,
-                        (mu0 / diff) * (np.exp(-tau_r / mu) - np.exp(-tau_r / mu0)),
-                        (tau_r / mu) * np.exp(-tau_r / mu),
-                    )
-                scat = alb_r * np.maximum(trans_term, 0.0)
-
-            # Subtle phase boost at low phase, gentler at high phase
-            cos_phase = np.clip(-np.sum(d_r * sun_dir, axis=-1), -1.0, 1.0)
-            phase_factor = 0.72 + 0.35 * (0.5 * (cos_phase + 1.0))
-
-            # Subtle warm planetshine from sunlit hemisphere of Saturn (+x)
-            u_to_pl = -p_r / np.linalg.norm(p_r, axis=-1, keepdims=True)
-            sun_facing = np.clip(np.sum(-u_to_pl * sun_dir, axis=-1), 0.0, 1.0)
-            r_norm = np.linalg.norm(p_r, axis=-1)
-            planetshine = 0.025 * sun_facing * (A_EQ / r_norm) ** 2 * (1.0 - np.exp(-tau_r))
-
-            ring_rad = rgb_r * (
-                (1.65 * scat * phase_factor * in_sun) + planetshine
-            )[:, None]
-
-            alpha = 1.0 - np.exp(-tau_r / mu)
-            # Composite ring over background (planet or space)
-            bg = img[hit_rp]
-            bg_in = bg[in_ring]
-            bg[in_ring] = ring_rad + (1.0 - alpha[:, None]) * bg_in
-            img[hit_rp] = bg
-
-    # Gentle sRGB-like tone curve so bright B ring doesn't clip while C ring & terminator read clearly
-    img = np.clip(img, 0.0, None)
-    img = img / (1.0 + 0.25 * img)
-    img = np.clip(img, 0.0, 1.0) ** (1.0 / 2.2)
     return img
+
+
+def shade_rays(cam_pos, dirs, sun_el_deg=B_SUN_DEG, exposure=1.04):
+    """Shade rays and apply optical bloom + ACES Filmic tone mapping."""
+    return apply_camera_optics(
+        shade_rays_linear(cam_pos, dirs, sun_el_deg=sun_el_deg),
+        exposure=exposure,
+    )
 
 
 def render_scene(cam_pos, look_at, hfov_deg=44.0, nx=1200, ny=750,
@@ -291,8 +278,9 @@ def render_scene(cam_pos, look_at, hfov_deg=44.0, nx=1200, ny=750,
 
 
 def render_camera_view(cam_pos, yaw_deg, pitch_deg, roll_deg, focal_mm,
-                       theta_deg=90.0, nx=1920, ny=1080, sun_el_deg=B_SUN_DEG):
-    """Exact 16:9 (36x20.25 mm) render from yaw/pitch/roll/focal_mm."""
+                       theta_deg=90.0, nx=1920, ny=1080, sun_el_deg=B_SUN_DEG,
+                       ssaa=2, exposure=1.04):
+    """Exact 16:9 (36x20.25 mm) render with linear-HDR supersampling (ssaa x ssaa)."""
     th = np.radians(theta_deg)
     inward = np.array([-np.cos(th), -np.sin(th), 0.0])
     prograde = np.array([-np.sin(th), np.cos(th), 0.0])
@@ -311,12 +299,28 @@ def render_camera_view(cam_pos, yaw_deg, pitch_deg, roll_deg, focal_mm,
     up = -np.sin(r) * right0 + np.cos(r) * up0
 
     tx, ty = 18.0 / focal_mm, 10.125 / focal_mm
-    xs = np.linspace(-tx, tx, nx)
-    ys = np.linspace(-ty, ty, ny)
-    X, Y = np.meshgrid(xs, ys)
-    dirs = fwd + X[..., None] * right + Y[..., None] * up
-    dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
-    return shade_rays(cam_pos, dirs, sun_el_deg=sun_el_deg)
+    dx = (2.0 * tx) / nx
+    dy = (2.0 * ty) / ny
+    xs_base = -tx + (np.arange(nx) + 0.5) * dx
+    ys_base = -ty + (np.arange(ny) + 0.5) * dy
+
+    # Rotated-grid subpixel offsets for smooth antialiasing of curved ringlets
+    if ssaa == 2:
+        sub_offsets = [(-0.25, -0.125), (0.25, 0.125), (-0.125, 0.25), (0.125, -0.25)]
+    elif ssaa == 1:
+        sub_offsets = [(0.0, 0.0)]
+    else:
+        grid = (np.arange(ssaa) + 0.5) / ssaa - 0.5
+        sub_offsets = [(ox, oy) for oy in grid for ox in grid]
+
+    hdr = np.zeros((ny, nx, 3), dtype=np.float64)
+    for ox, oy in sub_offsets:
+        X, Y = np.meshgrid(xs_base + ox * dx, ys_base + oy * dy)
+        dirs = fwd + X[..., None] * right + Y[..., None] * up
+        dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+        hdr += shade_rays_linear(cam_pos, dirs, sun_el_deg=sun_el_deg)
+    hdr /= len(sub_offsets)
+    return apply_camera_optics(hdr, exposure=exposure)
 
 
 def render_cylindrical_panorama(theta_deg=90.0, h_km=-1_000.0, el_max_deg=50.0,
@@ -381,7 +385,36 @@ def render_equirectangular_panorama(theta_deg=90.0, h_km=-10_000.0,
     return shade_rays(cam_pos, dirs, sun_el_deg=sun_el_deg)
 
 
+def render_hero(out_name="fig12_hero_50mm.png", ssaa=2):
+    """Render the 1920x1080 50 mm hero shot and save to diagrams/out_name."""
+    t0 = time.time()
+    hero = render_camera_view(
+        cam_pos=np.array([0.0, 111_600.0, -10_000.0]),
+        yaw_deg=-33.24, pitch_deg=12.93, roll_deg=-10.0, focal_mm=50.0,
+        theta_deg=90.0, nx=1920, ny=1080, ssaa=ssaa,
+    )
+    out_hero = OUT / out_name
+    plt.imsave(out_hero, np.flipud(hero))
+    if out_name != "fig12_hero_50mm.png":
+        shutil.copy2(out_hero, OUT / "fig12_hero_50mm.png")
+    print(f"wrote {out_hero} in {time.time() - t0:.2f}s (ssaa={ssaa})")
+    return out_hero
+
+
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hero-only", action="store_true",
+                    help="Render only the 1920x1080 hero shot")
+    ap.add_argument("--out", default="fig12_hero_50mm.png",
+                    help="Output filename inside diagrams/ for hero shot")
+    ap.add_argument("--ssaa", type=int, default=2,
+                    help="Supersampling factor (default 2 -> 4 rotated samples/px)")
+    args = ap.parse_args()
+
+    if args.hero_only:
+        render_hero(args.out, ssaa=args.ssaa)
+        return
+
     t0 = time.time()
     # Camera on the lit (south) side at ~6.5 R_S, phase ~105° from Sun (+x):
     # Sun is at (+x, z < 0), so Saturn's shadow stretches in -x.
@@ -514,14 +547,7 @@ def main():
     print(f"wrote {out_eq} in {time.time() - t1:.2f}s")
 
     # Direct 1920x1080 (16:9) render of the user's chosen 50mm hero view
-    hero = render_camera_view(
-        cam_pos=np.array([0.0, 111_600.0, -10_000.0]),
-        yaw_deg=-33.24, pitch_deg=12.93, roll_deg=-10.0, focal_mm=50.0,
-        theta_deg=90.0, nx=1920, ny=1080,
-    )
-    out_hero = OUT / "fig12_hero_50mm.png"
-    plt.imsave(out_hero, np.flipud(hero))
-    print(f"wrote {out_hero}")
+    render_hero(args.out, ssaa=args.ssaa)
 
 
 if __name__ == "__main__":
