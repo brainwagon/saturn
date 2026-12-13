@@ -645,7 +645,9 @@ vec4 march_limb_atmosphere(vec3 cam_pos, vec3 d, float t_enter, float t_exit, ve
 
 vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, float in_sun_soft,
                  float tau_los_override, float lit_blend_override) {
-  float r_rp = length(p_r.xy);
+  vec2 dp_km = t_rp * d_r.xy;
+  float dr_cam = dot(dp_km, u_e_rad.xy) + 0.5 * dot(dp_km, dp_km) / max(u_r_cam_km, 60268.0);
+  float r_rp = (t_rp < 200.0) ? (u_r_cam_km + dr_cam) : length(p_r.xy);
   float d_ang = (2.0 * u_half_tan.y) / max(u_res.y, 1.0);
   float w_px = t_rp * d_ang;
   vec2 r_hat = p_r.xy / max(r_rp, 1.0);
@@ -661,18 +663,24 @@ vec4 shade_rings(vec3 p_r, vec3 d_r, float t_rp, vec3 sun_dir, float cam_z, floa
   float wake_amp = rp.w;
 
   if (w_px < 0.25) {
-    vec2 dp_km = p_r.xy - u_cam_pos.xy;
-    float dr_cam = dot(dp_km, u_e_rad.xy) + 0.5 * dot(dp_km, dp_km) / max(u_r_cam_km, 60268.0);
     float darc_cam = dot(dp_km, u_e_pro.xy);
     float wx = mod(u_wake_phase.x + dr_cam, 32.0);
     float wy = mod(u_wake_phase.y + darc_cam - 1.5 * u_omega0 * dr_cam * u_time, 32.0);
     float fade1 = 1.0 - smoothstep(0.03, 0.25, w_px);
-    float fade2 = 1.0 - smoothstep(0.004, 0.045, w_px);
+    float fade2 = 1.0 - smoothstep(0.006, 0.055, w_px);
+    float fade3 = 1.0 - smoothstep(0.0015, 0.018, w_px);
     vec2 q1 = vec2(wx * 16.0 + wy * 6.0, -wx * 2.0 + wy * 3.0);
-    float w_n = vnoise2_p(q1, vec2(32.0));
-    float g_n = (fade2 > 0.001) ? vnoise2_p(vec2(wx * 64.0, wy * 64.0), vec2(64.0)) : 0.0;
-    tau_r = max(tau_r * (1.0 + 0.26 * w_n * (0.35 + 0.65 * wake_amp) * fade1), 0.0);
-    alb_r = clamp(alb_r * (1.0 + 0.10 * w_n * fade1 + 0.16 * g_n * fade2), 0.0, 1.0);
+    float w_n1 = vnoise2_p(q1, vec2(32.0));
+    float w_n2 = (fade2 > 0.001)
+      ? vnoise2_p(vec2(wx * 38.0 + wy * 16.0, -wx * 6.0 + wy * 8.0), vec2(64.0))
+      : 0.0;
+    float g_n3 = (fade3 > 0.001)
+      ? vnoise2_p(vec2(wx * 96.0 + wy * 48.0, -wx * 48.0 + wy * 96.0), vec2(128.0))
+      : 0.0;
+    float wake_n = 0.65 * w_n1 * fade1 + 0.35 * w_n2 * fade2;
+    float grain_n = 0.55 * w_n2 * fade2 + 0.45 * g_n3 * fade3;
+    tau_r = max(tau_r * (1.0 + 0.26 * wake_n * (0.35 + 0.65 * wake_amp)), 0.0);
+    alb_r = clamp(alb_r * (1.0 + 0.10 * wake_n + 0.14 * grain_n), 0.0, 1.0);
   }
 
   float omega_k = sqrt(GM_SAT / (r_rp * r_rp * r_rp));
