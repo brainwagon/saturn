@@ -37,7 +37,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   h1 { font-size: 16px; font-weight: 600; color: #f2e3c2; }
   .sub { font-size: 12px; color: #9aa0aa; }
   .frame-wrap {
-    width: 100%; max-width: 1120px; aspect-ratio: 3 / 2;
+    width: 100%; max-width: 1120px; aspect-ratio: 16 / 9;
     position: relative; border: 1px solid #2b2f3a; border-radius: 6px;
     overflow: hidden; background: #000; cursor: grab;
   }
@@ -244,7 +244,7 @@ function draw() {
   const up = [-sr*right0[0] + cr*up0[0], -sr*right0[1] + cr*up0[1], -sr*right0[2] + cr*up0[2]];
 
   const tx = 18.0 / focalMm;
-  const ty = 12.0 / focalMm;
+  const ty = 10.125 / focalMm;
   gl.uniform3fv(uFwd, fwd);
   gl.uniform3fv(uRight, right);
   gl.uniform3fv(uUp, up);
@@ -256,7 +256,7 @@ function draw() {
   hud.innerHTML =
     `Yaw: ${yawDeg.toFixed(1)}° (0°=Saturn, +90°=prograde)<br>` +
     `Pitch: ${pitchDeg >= 0 ? "+" : ""}${pitchDeg.toFixed(1)}° · Roll: ${rollDeg >= 0 ? "+" : ""}${rollDeg.toFixed(0)}°<br>` +
-    `Lens: ${focalMm.toFixed(0)} mm (35mm) · FOV: ${hfov}° × ${vfov}°`;
+    `Lens: ${focalMm.toFixed(0)} mm (16:9) · FOV: ${hfov}° × ${vfov}°`;
 
   const state = {
     epoch: "2026-12-13",
@@ -269,7 +269,9 @@ function draw() {
     },
     lens: {
       focal_mm: +focalMm.toFixed(1),
-      sensor_mm: [36, 24],
+      sensor_mm: [36, 20.25],
+      aspect_ratio: "16:9",
+      resolution: [1920, 1080],
       hfov_deg: +hfov,
       vfov_deg: +vfov,
     },

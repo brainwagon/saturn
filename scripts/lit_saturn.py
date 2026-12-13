@@ -291,8 +291,8 @@ def render_scene(cam_pos, look_at, hfov_deg=44.0, nx=1200, ny=750,
 
 
 def render_camera_view(cam_pos, yaw_deg, pitch_deg, roll_deg, focal_mm,
-                       theta_deg=90.0, nx=1500, ny=1000, sun_el_deg=B_SUN_DEG):
-    """Exact 35mm full-frame (36x24mm) render from yaw/pitch/roll/focal_mm."""
+                       theta_deg=90.0, nx=1920, ny=1080, sun_el_deg=B_SUN_DEG):
+    """Exact 16:9 (36x20.25 mm) render from yaw/pitch/roll/focal_mm."""
     th = np.radians(theta_deg)
     inward = np.array([-np.cos(th), -np.sin(th), 0.0])
     prograde = np.array([-np.sin(th), np.cos(th), 0.0])
@@ -310,7 +310,7 @@ def render_camera_view(cam_pos, yaw_deg, pitch_deg, roll_deg, focal_mm,
     right = np.cos(r) * right0 + np.sin(r) * up0
     up = -np.sin(r) * right0 + np.cos(r) * up0
 
-    tx, ty = 18.0 / focal_mm, 12.0 / focal_mm
+    tx, ty = 18.0 / focal_mm, 10.125 / focal_mm
     xs = np.linspace(-tx, tx, nx)
     ys = np.linspace(-ty, ty, ny)
     X, Y = np.meshgrid(xs, ys)
@@ -513,11 +513,11 @@ def main():
     plt.imsave(out_eq, np.flipud(eq_pano))
     print(f"wrote {out_eq} in {time.time() - t1:.2f}s")
 
-    # Direct full-res render of the user's chosen 50mm hero view
+    # Direct 1920x1080 (16:9) render of the user's chosen 50mm hero view
     hero = render_camera_view(
         cam_pos=np.array([0.0, 111_600.0, -10_000.0]),
         yaw_deg=-33.24, pitch_deg=12.93, roll_deg=-10.0, focal_mm=50.0,
-        theta_deg=90.0, nx=1800, ny=1200,
+        theta_deg=90.0, nx=1920, ny=1080,
     )
     out_hero = OUT / "fig12_hero_50mm.png"
     plt.imsave(out_hero, np.flipud(hero))
