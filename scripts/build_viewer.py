@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 OUT_HTML = ROOT / "viewer" / "saturn_viewer.html"
 OUT_HTML.parent.mkdir(exist_ok=True)
+DOCS_HTML = ROOT / "docs" / "index.html"
+DOCS_HTML.parent.mkdir(exist_ok=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gpu_saturn import _saturn_star_directions  # noqa: E402
@@ -1828,8 +1830,9 @@ def main():
         .replace("__N_STARS__", str(len(stars)))
     )
     OUT_HTML.write_text(html, encoding="utf-8")
+    DOCS_HTML.write_text(html, encoding="utf-8")
     print(
-        f"wrote {OUT_HTML} ({OUT_HTML.stat().st_size / 1e6:.2f} MB) "
+        f"wrote {OUT_HTML} & {DOCS_HTML} ({OUT_HTML.stat().st_size / 1e6:.2f} MB) "
         f"[rings={len(props)}, gi={gi.shape[1]}x{gi.shape[0]}, stars={len(stars)}]"
     )
 
